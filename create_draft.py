@@ -10,10 +10,10 @@ import imaplib
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
 
-# 계정 및 환경변수 설정
-GMAIL_USER = "taeafilm@gmail.com"
+# 계정 및 환경변수 설정 (환경변수가 비어 있으면 기존 기본값 사용)
+GMAIL_USER = os.environ.get("GMAIL_USER") or "taeafilm@gmail.com"
 GMAIL_PASS = (os.environ.get("GMAIL_APP_PASSWORD") or os.environ.get("GMAIL_PASS") or "").replace(" ", "")
-TO_EMAIL = "7467@11stcorp.com"
+TO_EMAIL = os.environ.get("TO_EMAIL") or "7467@11stcorp.com"
 GEMINI_API_KEY = os.environ.get("GEMINI_API_KEY", "").strip()
 
 # 1. 날짜 및 한글 요일 계산
@@ -40,7 +40,7 @@ NON_BEAUTY_EXCLUDE_KEYWORDS = [
 def fetch_article_summary(url):
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with urllib.request.urlopen(req, timeout=5) as resp:
             content = resp.read().decode("utf-8", errors="ignore")
             patterns = [
                 r'<meta[^>]+property=["\']og:description["\'][^>]+content=["\']([^"\']+)["\']',
@@ -60,6 +60,26 @@ def fetch_article_summary(url):
     return ""
 
 # 4. 실시간 뷰티 전용 구글 뉴스 RSS 크롤링 (엄격한 이중 필터링)
+def fetch_rss_items(query):
+    """구글 뉴스 RSS에서 <item> 목록을 읽어온다. HTTP 503 등 일시 오류는 3회 재시도."""
+    encoded_query = urllib.parse.quote(query)
+    rss_url = f"https://news.google.com/rss/search?q={encoded_query}&hl=ko&gl=KR&ceid=KR:ko"
+    for attempt in range(1, 4):
+        req = urllib.request.Request(
+            rss_url,
+            headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                tree = ET.fromstring(resp.read())
+            return tree.findall(".//item")
+        except Exception as e:
+            print(f"RSS 크롤링 오류 (시도 {attempt}/3): {e}")
+            if attempt < 3:
+                time.sleep(3 * attempt)
+    return []
+
+
 def fetch_cosmetic_news():
     # 1차: 구글 뉴스 검색 쿼리에서 필수 뷰티 단어 한정 및 비뷰티 제외어 적용
     query = (
@@ -69,59 +89,64 @@ def fetch_cosmetic_news():
         '신제품 OR 출시 OR 신상 OR 완판 OR 랭킹 OR 쿠션 OR 앰플 OR 세럼 OR 크림 OR 립) '
         '-게임 -반도체 -증시 -ETF -소득 -최빈국 when:2d'
     )
-    encoded_query = urllib.parse.quote(query)
-    rss_url = f"https://news.google.com/rss/search?q={encoded_query}&hl=ko&gl=KR&ceid=KR:ko"
-    
-    req = urllib.request.Request(
-        rss_url,
-        headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+    # 폴백: 1차 쿼리가 계속 실패(예: HTTP 503)할 때 쓰는 단순 쿼리
+    fallback_query = (
+        '(화장품 OR 뷰티 OR 스킨케어) '
+        '(신제품 OR 출시 OR 랭킹 OR 쿠션 OR 앰플 OR 세럼 OR 립) '
+        '-게임 -증시 when:2d'
     )
-    
+
+    items = fetch_rss_items(query)
+    if not items:
+        print("기본 쿼리 실패 → 단순 쿼리로 재시도합니다.")
+        items = fetch_rss_items(fallback_query)
+    if not items:
+        return []
+
     articles = []
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            tree = ET.fromstring(resp.read())
-            items = tree.findall(".//item")
-            for item in items:
-                raw_title = (item.find("title").text or "").strip()
-                link = (item.find("link").text or "").strip()
-                source_elem = item.find("source")
-                source_name = source_elem.text.strip() if source_elem is not None and source_elem.text else ""
-                
-                # "기사 제목 - 언론사" 분리
-                if " - " in raw_title:
-                    parts = raw_title.rsplit(" - ", 1)
-                    title = parts[0].strip()
-                    if not source_name:
-                        source_name = parts.strip()
-                else:
-                    title = raw_title
-                    
-                # [2차 필터]: 뷰티 필수 키워드가 하나도 없으면 스킵
-                if not any(k in title for k in BEAUTY_MUST_KEYWORDS):
-                    continue
-                    
-                # [3차 필터]: 비(非)뷰티 제외 키워드가 포함되어 있으면 스킵
-                if any(k in title for k in NON_BEAUTY_EXCLUDE_KEYWORDS):
-                    continue
-                    
-                # 중복 기사 제거
-                if any(a["title"] == title for a in articles):
-                    continue
-                    
-                meta_desc = fetch_article_summary(link)
-                
-                articles.append({
-                    "title": title,
-                    "source": source_name or "언론사",
-                    "link": link,
-                    "desc": meta_desc
-                })
-                if len(articles) >= 5:
-                    break
+        for item in items:
+            title_elem = item.find("title")
+            link_elem = item.find("link")
+            raw_title = (title_elem.text if title_elem is not None and title_elem.text else "").strip()
+            link = (link_elem.text if link_elem is not None and link_elem.text else "").strip()
+            source_elem = item.find("source")
+            source_name = source_elem.text.strip() if source_elem is not None and source_elem.text else ""
+
+            # "기사 제목 - 언론사" 분리
+            if " - " in raw_title:
+                parts = raw_title.rsplit(" - ", 1)
+                title = parts[0].strip()
+                if not source_name:
+                    source_name = parts[1].strip()
+            else:
+                title = raw_title
+
+            # [2차 필터]: 뷰티 필수 키워드가 하나도 없으면 스킵
+            if not any(k in title for k in BEAUTY_MUST_KEYWORDS):
+                continue
+
+            # [3차 필터]: 비(非)뷰티 제외 키워드가 포함되어 있으면 스킵
+            if any(k in title for k in NON_BEAUTY_EXCLUDE_KEYWORDS):
+                continue
+
+            # 중복 기사 제거
+            if any(a["title"] == title for a in articles):
+                continue
+
+            meta_desc = fetch_article_summary(link)
+
+            articles.append({
+                "title": title,
+                "source": source_name or "언론사",
+                "link": link,
+                "desc": meta_desc
+            })
+            if len(articles) >= 5:
+                break
     except Exception as e:
-        print(f"RSS 크롤링 오류: {e}")
-        
+        print(f"RSS 파싱 오류: {e}")
+
     return articles
 
 # 5. 요약 및 11번가 MD 인사이트 생성
@@ -202,12 +227,12 @@ def generate_insights(articles):
             desc = ""
             
         clean_title = re.sub(r'\[.*?\]', '', title)
-        clean_title = re.sub(r'By\s+[A-Za-z0-9가-힣]+', '', clean_title).strip()
+        clean_title = re.sub(r'By\s+[A-Za-z0-9가-힣]+', '', clean_title).strip().rstrip(' .!?~')
         
         if desc and len(desc) > 20:
             clean_s = [s.strip() for s in re.split(r'[.!?]', desc) if len(s.strip()) > 10 and not any(b in s for b in bad_phrases)]
             if len(clean_s) >= 2:
-                a["summary"] = f"• {clean_s[0]}.<br>• {clean_s}."
+                a["summary"] = f"• {clean_s[0]}.<br>• {clean_s[1]}."
             elif len(clean_s) == 1:
                 a["summary"] = f"• {clean_title}.<br>• {clean_s[0]}."
             else:
@@ -261,6 +286,11 @@ if not articles:
     raise Exception("뷰티 뉴스를 크롤링하지 못했습니다.")
 articles = generate_insights(articles)
 
+def card_text(value):
+    """HTML 카드에 넣을 텍스트를 이스케이프하되, 요약문의 <br> 줄바꿈은 유지한다."""
+    return html.escape(str(value), quote=True).replace("&lt;br&gt;", "<br>")
+
+
 # 7. HTML 카드 생성 (완전한 화이트 배경 및 11번가 서체)
 cards_html = ""
 for idx, a in enumerate(articles):
@@ -270,17 +300,17 @@ for idx, a in enumerate(articles):
     
     cards_html += f"""
         <div style="{border_style}">
-          <div style="font-size:13px; color:#FA2828; font-weight:800; margin-bottom:6px; letter-spacing:0.3px;">{num_str} {a['source']}</div>
-          <div style="font-size:18px; font-weight:800; color:#111111; margin-bottom:12px; line-height:1.42; letter-spacing:-0.4px;">{a['title']}</div>
+          <div style="font-size:13px; color:#FA2828; font-weight:800; margin-bottom:6px; letter-spacing:0.3px;">{num_str} {card_text(a['source'])}</div>
+          <div style="font-size:18px; font-weight:800; color:#111111; margin-bottom:12px; line-height:1.42; letter-spacing:-0.4px;">{card_text(a['title'])}</div>
           <div style="font-size:13px; color:#444444; line-height:1.65; margin-bottom:14px;">
-            {a['summary']}
+            {card_text(a['summary'])}
           </div>
           <div style="background-color:#fff5f5; border-radius:8px; padding:13px 15px; border-left:3px solid #FA2828; font-size:13px; line-height:1.55; color:#222222; margin-bottom:12px;">
             <b style="color:#FA2828;">💡 MD 인사이트:</b><br>
-            {a['insight']}
+            {card_text(a['insight'])}
           </div>
           <div style="text-align:right;">
-            <a href="{a['link']}" target="_blank" style="color:#666666; font-size:12px; text-decoration:none; font-weight:700;">🔗 기사 원문 보기 &gt;</a>
+            <a href="{html.escape(a['link'], quote=True)}" target="_blank" style="color:#666666; font-size:12px; text-decoration:none; font-weight:700;">🔗 기사 원문 보기 &gt;</a>
           </div>
         </div>
     """
